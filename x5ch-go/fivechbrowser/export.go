@@ -192,18 +192,13 @@ func extractPlainText(innerHTML string) string {
 // threadExternalID は "5ch:host/path/datnum" 形式で、各投稿の external_id 組み立てに使う。
 // Ruby版には存在しない、このプロジェクト独自の機能。
 func ParsePostsForExport(html string, threadExternalID string) []ExportPost {
-	chunks := postChunkSplitPattern.Split(html, -1)
-	if len(chunks) > 0 {
-		chunks = chunks[1:]
-	}
-
 	var posts []ExportPost
-	for _, chunk := range chunks {
-		numMatch := postIDPattern.FindStringSubmatch(chunk)
-		if numMatch == nil {
+	for _, pair := range postChunks(html) {
+		openTag, chunk := pair[0], pair[1]
+		num := postNum(openTag, chunk)
+		if num == 0 {
 			continue
 		}
-		num := atoiSafe(numMatch[1])
 
 		authorDisplay := "名無し"
 		mailEncoded := ""
@@ -221,14 +216,8 @@ func ParsePostsForExport(html string, threadExternalID string) []ExportPost {
 			}
 		}
 
-		postedAtRaw := ""
-		if m := postDatePattern.FindStringSubmatch(chunk); m != nil {
-			postedAtRaw = strings.TrimSpace(m[1])
-		}
-		userID := ""
-		if m := postUIDPattern.FindStringSubmatch(chunk); m != nil {
-			userID = strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(m[1]), "ID:"))
-		}
+		postedAtRaw := postDateText(chunk)
+		userID := strings.TrimPrefix(postUIDText(openTag, chunk), "ID:")
 
 		bodyHTML := ""
 		if m := postContentPattern.FindStringSubmatch(chunk); m != nil {
