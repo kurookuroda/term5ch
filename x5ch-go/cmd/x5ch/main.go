@@ -40,6 +40,9 @@ func main() {
 		case "read":
 			runReadCommand(os.Args[2:])
 			return
+		case "webhook-send":
+			runWebhookSendCommand(os.Args[2:])
+			return
 		}
 	}
 

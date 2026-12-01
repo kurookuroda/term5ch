@@ -97,6 +97,10 @@ func (b *Browser) SearchGlobal(keyword string) ([]ThreadInfo, error) {
 	return SearchGlobal(b.fetcher, b.history, keyword)
 }
 
+func (b *Browser) SearchGlobalWithBackend(keyword string, backend string) ([]ThreadInfo, error) {
+	return SearchGlobalWithBackend(b.fetcher, b.history, keyword, backend)
+}
+
 func (b *Browser) GetThreadData(t *ThreadInfo) ([]Post, error) {
 	readURL, err := buildReadURL(t.BoardURL, t.DatFile)
 	if err != nil {

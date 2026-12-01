@@ -14,6 +14,7 @@ type appConfig struct {
 	DiscordChannelID string
 	HistoryFile      string
 	QueueFile        string
+	WebhookURLsFile  string
 	LockFile         string
 	PIDFile          string
 	CacheExpiration  time.Duration
@@ -30,6 +31,7 @@ func loadConfig() appConfig {
 		DiscordChannelID: os.Getenv("X5CH_DISCORD_CHANNEL_ID"),
 		HistoryFile:      envOr("X5CH_HISTORY_FILE", filepath.Join(home, ".x5ch_history.json")),
 		QueueFile:        envOr("X5CH_QUEUE_FILE", filepath.Join(home, ".x5ch_queue.json")),
+		WebhookURLsFile:  envOr("X5CH_WEBHOOK_URLS_FILE", filepath.Join(home, ".x5ch_webhooks.json")),
 		LockFile:         envOr("X5CH_LOCK_FILE", filepath.Join(home, ".x5ch.lock")),
 		PIDFile:          envOr("X5CH_PID_FILE", filepath.Join(home, ".x5ch.pid")),
 		CacheExpiration:  300 * time.Second,

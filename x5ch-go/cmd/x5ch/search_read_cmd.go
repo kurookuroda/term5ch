@@ -82,18 +82,35 @@ func writeEnvelope(env jsonEnvelope) {
 	_ = encoder.Encode(env)
 }
 
-// runSearchCommand は `x5ch search <keyword>` を処理する。
+// runSearchCommand は `x5ch search <keyword> [--backend auto|find|ff5ch] [--sort asis|new|count]` を処理する。
 func runSearchCommand(args []string) {
-	if len(args) < 1 {
-		writeEnvelope(jsonEnvelope{OK: false, Error: "使い方: x5ch search <keyword>", ErrorType: "other"})
+	backend := "auto"
+	sortMode := "asis"
+	var rest []string
+	for i := 0; i < len(args); i++ {
+		if args[i] == "--backend" && i+1 < len(args) {
+			backend = args[i+1]
+			i++
+		} else if args[i] == "--sort" && i+1 < len(args) {
+			sortMode = args[i+1]
+			i++
+		} else {
+			rest = append(rest, args[i])
+		}
+	}
+	if len(rest) < 1 {
+		writeEnvelope(jsonEnvelope{OK: false, Error: "使い方: x5ch search <keyword> [--backend auto|find|ff5ch] [--sort asis|new|count]", ErrorType: "other"})
 		os.Exit(1)
 	}
-	keyword := args[0]
+	keyword := rest[0]
 
 	cfg := loadConfig()
 	browser := fivechbrowser.NewBrowser(cfg.UserAgent, nullHistory{}, cfg.CacheExpiration)
 
-	results, err := browser.SearchGlobal(keyword)
+	results, err := browser.SearchGlobalWithBackend(keyword, backend)
+	if err == nil {
+		results, err = fivechbrowser.SortResults(results, sortMode)
+	}
 	if err != nil {
 		writeEnvelope(jsonEnvelope{OK: false, Error: err.Error(), ErrorType: classifyErrorType(err), ErrorURL: extractErrorURL(err)})
 		os.Exit(1)

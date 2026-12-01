@@ -1,0 +1,978 @@
+diff --git a/x5ch-go/README.md b/x5ch-go/README.md
+index 3cf3dfb..89ebccd 100644
+--- a/x5ch-go/README.md
++++ b/x5ch-go/README.md
+@@ -7,16 +7,23 @@ Ruby製CLI「x5ch」（5chブラウザ + Discord転送ツール）をGoに移植
+ 対話TUI以外に、非対話で使えるサブコマンドがあります。
+ 
+ ```bash
+-x5ch search <keyword>                          # 全板検索(JSON出力、TTS連携等向け)
++x5ch search <keyword> [--backend auto|find|ff5ch] [--sort asis|new|count]  # 全板検索(JSON出力、TTS連携等向け)
+ x5ch read <board_url> <dat_file>                # スレ本文取得(JSON出力、TTS連携等向け)
+ x5ch export <board_url> <dat_file> [--since-num N]  # アーカイブ用の完全なJSON出力(BBSミラー用)
++x5ch export-batch --source history|queue [--incremental]  # 複数スレを一括でexport
++x5ch webhook-send <json_file|-> [--webhook-url URL ...]  # export/export-batchのJSONをDiscord Webhookへ送信
+ ```
+ 
+ `search`/`read`は `{"ok": true/false, ...}` という封筒構造で結果を返します(失敗時は`error`/`error_type`)。
+ `export`は `source`/`thread`/`posts` を持つアーカイブ向けの完全な構造で、`mail`欄のデコード・
+ `reply_to`(返信関係)・`posted_at`のISO8601変換などを含みます。
+ 
+-**未実装**: 複数スレを一括で`export`する `export-batch` サブコマンドはまだありません。
++`search`の `--backend` は検索サービスを選ぶもので、`auto`(既定)は公式 `find.5ch.io` を主にし、
++エラーになるか0件だった場合に `ff5ch.syoboi.jp` へ自動で切り替えます。`--sort` は
++`new`(スレ立ての新しい順)/`count`(レス数の多い順)への並べ替えです。
++
++`webhook-send`は Bot トークン不要の Webhook 方式で、投稿を1件ずつ全URLへ送ります。
++URLは `--webhook-url` で指定するか、`~/.x5ch_webhooks.json`(JSON配列または改行区切りテキスト)に用意します。
+ 
+ ## ビルド
+ 
+@@ -66,6 +73,7 @@ export X5CH_DISCORD_CHANNEL_ID="..."
+ | `X5CH_DISCORD_CHANNEL_ID` | (空、Discord機能無効) |
+ | `X5CH_HISTORY_FILE` | `~/.x5ch_history.json` |
+ | `X5CH_QUEUE_FILE` | `~/.x5ch_queue.json` |
++| `X5CH_WEBHOOK_URLS_FILE` | `~/.x5ch_webhooks.json` |
+ | `X5CH_LOCK_FILE` | `~/.x5ch.lock` |
+ | `X5CH_PID_FILE` | `~/.x5ch.pid` |
+ 
+@@ -100,4 +108,5 @@ transfer/           Discord転送キューのワーカー(Ruby版 TransferWorker
+ pager/              スレッド本文のスクロール表示(Ruby版 ViPager 相当)
+ selector/           階層メニューのページング/選択UI(Ruby版 select_item 相当)
+ discord/            Discord REST API呼び出し(Ruby版 DiscordManager 相当)
++webhook/            Discord Webhook送信(webhook-send サブコマンド用)
+ ```
+diff --git a/x5ch-go/cmd/x5ch/config.go b/x5ch-go/cmd/x5ch/config.go
+index a6ef2a1..fc2f867 100644
+--- a/x5ch-go/cmd/x5ch/config.go
++++ b/x5ch-go/cmd/x5ch/config.go
+@@ -14,6 +14,7 @@ type appConfig struct {
+ 	DiscordChannelID string
+ 	HistoryFile      string
+ 	QueueFile        string
++	WebhookURLsFile  string
+ 	LockFile         string
+ 	PIDFile          string
+ 	CacheExpiration  time.Duration
+@@ -30,6 +31,7 @@ func loadConfig() appConfig {
+ 		DiscordChannelID: os.Getenv("X5CH_DISCORD_CHANNEL_ID"),
+ 		HistoryFile:      envOr("X5CH_HISTORY_FILE", filepath.Join(home, ".x5ch_history.json")),
+ 		QueueFile:        envOr("X5CH_QUEUE_FILE", filepath.Join(home, ".x5ch_queue.json")),
++		WebhookURLsFile:  envOr("X5CH_WEBHOOK_URLS_FILE", filepath.Join(home, ".x5ch_webhooks.json")),
+ 		LockFile:         envOr("X5CH_LOCK_FILE", filepath.Join(home, ".x5ch.lock")),
+ 		PIDFile:          envOr("X5CH_PID_FILE", filepath.Join(home, ".x5ch.pid")),
+ 		CacheExpiration:  300 * time.Second,
+diff --git a/x5ch-go/cmd/x5ch/main.go b/x5ch-go/cmd/x5ch/main.go
+index 227f52a..f5f5f98 100644
+--- a/x5ch-go/cmd/x5ch/main.go
++++ b/x5ch-go/cmd/x5ch/main.go
+@@ -40,6 +40,9 @@ func main() {
+ 		case "read":
+ 			runReadCommand(os.Args[2:])
+ 			return
++		case "webhook-send":
++			runWebhookSendCommand(os.Args[2:])
++			return
+ 		}
+ 	}
+ 
+diff --git a/x5ch-go/cmd/x5ch/search_read_cmd.go b/x5ch-go/cmd/x5ch/search_read_cmd.go
+index a1c7be6..b944032 100644
+--- a/x5ch-go/cmd/x5ch/search_read_cmd.go
++++ b/x5ch-go/cmd/x5ch/search_read_cmd.go
+@@ -82,18 +82,35 @@ func writeEnvelope(env jsonEnvelope) {
+ 	_ = encoder.Encode(env)
+ }
+ 
+-// runSearchCommand は `x5ch search <keyword>` を処理する。
++// runSearchCommand は `x5ch search <keyword> [--backend auto|find|ff5ch] [--sort asis|new|count]` を処理する。
+ func runSearchCommand(args []string) {
+-	if len(args) < 1 {
+-		writeEnvelope(jsonEnvelope{OK: false, Error: "使い方: x5ch search <keyword>", ErrorType: "other"})
++	backend := "auto"
++	sortMode := "asis"
++	var rest []string
++	for i := 0; i < len(args); i++ {
++		if args[i] == "--backend" && i+1 < len(args) {
++			backend = args[i+1]
++			i++
++		} else if args[i] == "--sort" && i+1 < len(args) {
++			sortMode = args[i+1]
++			i++
++		} else {
++			rest = append(rest, args[i])
++		}
++	}
++	if len(rest) < 1 {
++		writeEnvelope(jsonEnvelope{OK: false, Error: "使い方: x5ch search <keyword> [--backend auto|find|ff5ch] [--sort asis|new|count]", ErrorType: "other"})
+ 		os.Exit(1)
+ 	}
+-	keyword := args[0]
++	keyword := rest[0]
+ 
+ 	cfg := loadConfig()
+ 	browser := fivechbrowser.NewBrowser(cfg.UserAgent, nullHistory{}, cfg.CacheExpiration)
+ 
+-	results, err := browser.SearchGlobal(keyword)
++	results, err := browser.SearchGlobalWithBackend(keyword, backend)
++	if err == nil {
++		results, err = fivechbrowser.SortResults(results, sortMode)
++	}
+ 	if err != nil {
+ 		writeEnvelope(jsonEnvelope{OK: false, Error: err.Error(), ErrorType: classifyErrorType(err), ErrorURL: extractErrorURL(err)})
+ 		os.Exit(1)
+diff --git a/x5ch-go/cmd/x5ch/webhook_send_cmd.go b/x5ch-go/cmd/x5ch/webhook_send_cmd.go
+new file mode 100644
+index 0000000..b8703ac
+--- /dev/null
++++ b/x5ch-go/cmd/x5ch/webhook_send_cmd.go
+@@ -0,0 +1,174 @@
++package main
++
++import (
++	"encoding/json"
++	"fmt"
++	"io"
++	"os"
++	"strings"
++
++	"x5ch-go/fivechbrowser"
++	"x5ch-go/webhook"
++)
++
++// webhookEnvelope は webhook-send の出力封筒。
++type webhookEnvelope struct {
++	OK          bool                `json:"ok"`
++	SentThreads int                 `json:"sent_threads"`
++	SentPosts   int                 `json:"sent_posts"`
++	Failures    map[string][]string `json:"failures"`
++}
++
++func webhookStrField(m map[string]any, key string) string {
++	s, _ := m[key].(string)
++	return s
++}
++
++func webhookIntField(m map[string]any, key string) int {
++	f, _ := m[key].(float64)
++	return int(f)
++}
++
++// runWebhookSendCommand は `x5ch webhook-send <json_file|-> [--webhook-url URL ...]` を処理する。
++//
++// `export`/`export-batch`が出力したJSON(単一ExportResult、または
++// {ok,threads,errors}形式のどちらも可)を読み込み、各スレッドのposts配列を
++// 1件ずつ、指定した(または設定ファイルの)全webhook URLへブロードキャストする。
++func runWebhookSendCommand(args []string) {
++	var urlsOverride []string
++	var positional []string
++
++	for i := 0; i < len(args); i++ {
++		arg := args[i]
++		if arg == "--webhook-url" {
++			i++
++			if i < len(args) {
++				urlsOverride = append(urlsOverride, args[i])
++			}
++		} else if strings.HasPrefix(arg, "--webhook-url=") {
++			urlsOverride = append(urlsOverride, strings.TrimPrefix(arg, "--webhook-url="))
++		} else {
++			positional = append(positional, arg)
++		}
++	}
++
++	if len(positional) < 1 {
++		fmt.Fprintln(os.Stderr, "使い方: x5ch webhook-send <json_file|-> [--webhook-url URL ...]")
++		fmt.Fprintln(os.Stderr, "例:     x5ch export ... | x5ch webhook-send -")
++		os.Exit(1)
++	}
++
++	jsonPath := positional[0]
++
++	var raw []byte
++	var err error
++	if jsonPath == "-" {
++		raw, err = io.ReadAll(os.Stdin)
++	} else {
++		raw, err = os.ReadFile(jsonPath)
++	}
++	if err != nil {
++		fmt.Fprintf(os.Stderr, "ファイル読み込みエラー: %v\n", err)
++		os.Exit(1)
++	}
++
++	var data any
++	if err := json.Unmarshal(raw, &data); err != nil {
++		fmt.Fprintf(os.Stderr, "JSON解析エラー: %v\n", err)
++		os.Exit(1)
++	}
++
++	cfg := loadConfig()
++	urls := urlsOverride
++	if len(urls) == 0 {
++		urls = webhook.LoadWebhookURLs(cfg.WebhookURLsFile)
++	}
++	if len(urls) == 0 {
++		fmt.Fprintln(os.Stderr, "webhook URLが指定/設定されていません")
++		fmt.Fprintf(os.Stderr, "--webhook-url で指定するか、%s を用意してください\n", cfg.WebhookURLsFile)
++		os.Exit(1)
++	}
++
++	obj, _ := data.(map[string]any)
++	var threadEntries []any
++	formatOK := false
++	if obj != nil {
++		if v, ok := obj["threads"]; ok {
++			formatOK = true
++			threadEntries, _ = v.([]any)
++		} else if _, ok := obj["posts"]; ok {
++			formatOK = true
++			threadEntries = []any{data}
++		}
++	}
++	if !formatOK {
++		fmt.Fprintln(os.Stderr, "未対応のJSON形式です(export/export-batchが出力したJSONを指定してください)")
++		os.Exit(1)
++	}
++
++	totalSent := 0
++	allFailures := map[string][]string{}
++
++	for _, e := range threadEntries {
++		entry, _ := e.(map[string]any)
++		if entry == nil {
++			continue
++		}
++		postsRaw, _ := entry["posts"].([]any)
++		if len(postsRaw) == 0 {
++			continue
++		}
++
++		threadTitle := ""
++		if th, ok := entry["thread"].(map[string]any); ok {
++			threadTitle = webhookStrField(th, "title")
++		}
++
++		posts := make([]fivechbrowser.Post, 0, len(postsRaw))
++		for _, pr := range postsRaw {
++			p, _ := pr.(map[string]any)
++			if p == nil {
++				p = map[string]any{}
++			}
++			name := webhookStrField(p, "author_name_display")
++			if name == "" {
++				name = "名無し"
++			}
++			date := webhookStrField(p, "posted_at")
++			if date == "" {
++				date = webhookStrField(p, "posted_at_raw")
++			}
++			message := webhookStrField(p, "body_display")
++			if message == "" {
++				message = webhookStrField(p, "body_raw")
++			}
++			posts = append(posts, fivechbrowser.Post{
++				Num:     webhookIntField(p, "num"),
++				Name:    name,
++				Date:    date,
++				Message: message,
++			})
++		}
++
++		failures := webhook.BroadcastPosts(urls, posts)
++		totalSent += len(posts)
++		for url, failedNums := range failures {
++			for _, n := range failedNums {
++				allFailures[url] = append(allFailures[url], fmt.Sprintf("%s#%d", threadTitle, n))
++			}
++		}
++	}
++
++	encoder := json.NewEncoder(os.Stdout)
++	encoder.SetIndent("", "  ")
++	encoder.SetEscapeHTML(false)
++	_ = encoder.Encode(webhookEnvelope{
++		OK:          len(allFailures) == 0,
++		SentThreads: len(threadEntries),
++		SentPosts:   totalSent,
++		Failures:    allFailures,
++	})
++	if len(allFailures) > 0 {
++		os.Exit(1)
++	}
++}
+diff --git a/x5ch-go/fivechbrowser/browser.go b/x5ch-go/fivechbrowser/browser.go
+index d0e987c..40d12c4 100644
+--- a/x5ch-go/fivechbrowser/browser.go
++++ b/x5ch-go/fivechbrowser/browser.go
+@@ -97,6 +97,10 @@ func (b *Browser) SearchGlobal(keyword string) ([]ThreadInfo, error) {
+ 	return SearchGlobal(b.fetcher, b.history, keyword)
+ }
+ 
++func (b *Browser) SearchGlobalWithBackend(keyword string, backend string) ([]ThreadInfo, error) {
++	return SearchGlobalWithBackend(b.fetcher, b.history, keyword, backend)
++}
++
+ func (b *Browser) GetThreadData(t *ThreadInfo) ([]Post, error) {
+ 	readURL, err := buildReadURL(t.BoardURL, t.DatFile)
+ 	if err != nil {
+diff --git a/x5ch-go/fivechbrowser/search.go b/x5ch-go/fivechbrowser/search.go
+index 98da773..33d2a90 100644
+--- a/x5ch-go/fivechbrowser/search.go
++++ b/x5ch-go/fivechbrowser/search.go
+@@ -2,43 +2,80 @@ package fivechbrowser
+ 
+ import (
+ 	"fmt"
++	"html"
+ 	"net/url"
+ 	"regexp"
++	"sort"
+ 	"strconv"
+ 	"strings"
+ 	"unicode/utf8"
+ )
+ 
++// 検索バックエンドは2つある。
++//   - find: 公式 find.5ch.io のスレタイ検索。拾う範囲が広いが並びは勢い順で緩い。
++//   - ff5ch: ff5ch.syoboi.jp のスレタイ検索。題名一致の精度は高いが件数は少ない。
++//
++// 既定の backend="auto" は find を主、ff5ch を副とし、find がエラーになるか
++// 0件だった場合に ff5ch へ自動で切り替える。
++// どちらも結果HTMLから read.cgi リンクを抜く方式で、得られる情報は同等。
++// (Rust版 search.rs / Python版 search.py と同一仕様)
++
+ const searchBaseURL = "https://ff5ch.syoboi.jp/?q="
+ 
++const findSearchBaseURL = "https://find.5ch.io/search?q="
++
+ var searchResultPattern = regexp.MustCompile(
+ 	`(?i)<a\s+[^>]*href="(https?://[^.]+\.5ch\.(?:net|io)/test/read\.cgi/[^/]+/\d+/?)"[^>]*>(.+?)</a>`,
+ )
+ 
++// find.5ch.io の結果は <a class="list_line_link" href="//host/test/read.cgi/...">
++// の中に <div class="list_line_link_title">題名 (件数)</div> が入る形。
++var findResultPattern = regexp.MustCompile(
++	`(?is)<a\s+class="list_line_link"\s+href="(//[^.]+\.5ch\.(?:net|io)/test/read\.cgi/[^/]+/\d+/?)"[^>]*>\s*<div class="list_line_link_title">(.*?)</div>`,
++)
++
+ var threadURLPattern = regexp.MustCompile(
+ 	`https?://([^.]+)\.5ch\.(?:net|io)/test/read\.cgi/([^/]+)/(\d+)/?`,
+ )
+ 
++var findThreadURLPattern = regexp.MustCompile(
++	`^(?:https?:)?//([^.]+)\.5ch\.(?:net|io)/test/read\.cgi/([^/]+)/(\d+)/?`,
++)
++
+ var titleCountPattern = regexp.MustCompile(`^(.*)\((\d+)\)$`)
+ 
+-var htmlTagPattern = regexp.MustCompile(`<[^>]+>`)
++// find は題名の末尾に [数字] の注記を付けることがある (例: "...購入www [862423712] (508)")。
++var findTitleNotePattern = regexp.MustCompile(`\s*\[\d+\]$`)
+ 
+-func SearchGlobal(f *Fetcher, history HistoryStore, keyword string) ([]ThreadInfo, error) {
+-	searchURL := searchBaseURL + url.QueryEscape(keyword)
++var htmlTagPattern = regexp.MustCompile(`<[^>]+>`)
+ 
+-	body, _, err := f.Fetch(searchURL)
+-	if err != nil {
+-		return nil, fmt.Errorf("検索エラー: %w", err)
++// cleanTitle は結果HTMLから抜いた生の題名を整形し、(題名, レス数) を返す。
++// unescape / stripNote は find バックエンドの結果に対してのみ有効にする。
++func cleanTitle(rawTitle string, unescape bool, stripNote bool) (string, int) {
++	title := strings.TrimSpace(htmlTagPattern.ReplaceAllString(rawTitle, ""))
++	if unescape {
++		title = html.UnescapeString(title)
+ 	}
++	count := 0
++	if cm := titleCountPattern.FindStringSubmatch(title); cm != nil {
++		title = strings.TrimSpace(cm[1])
++		if n, err := strconv.Atoi(cm[2]); err == nil {
++			count = n
++		}
++	}
++	if stripNote {
++		title = strings.TrimSpace(findTitleNotePattern.ReplaceAllString(title, ""))
++	}
++	return title, count
++}
+ 
+-	html := toValidUTF8(body)
+-
++func collectResults(matches [][]string, threadPattern *regexp.Regexp, history HistoryStore, unescape bool, stripNote bool) []ThreadInfo {
+ 	var results []ThreadInfo
+-	for _, m := range searchResultPattern.FindAllStringSubmatch(html, -1) {
++	for _, m := range matches {
+ 		fullURL := m[1]
+ 		rawTitle := m[2]
+ 
+-		urlParts := threadURLPattern.FindStringSubmatch(fullURL)
++		urlParts := threadPattern.FindStringSubmatch(fullURL)
+ 		if urlParts == nil {
+ 			continue
+ 		}
+@@ -46,14 +83,7 @@ func SearchGlobal(f *Fetcher, history HistoryStore, keyword string) ([]ThreadInf
+ 		boardName := urlParts[2]
+ 		datNum := urlParts[3]
+ 
+-		title := strings.TrimSpace(htmlTagPattern.ReplaceAllString(rawTitle, ""))
+-		count := 0
+-		if cm := titleCountPattern.FindStringSubmatch(title); cm != nil {
+-			title = strings.TrimSpace(cm[1])
+-			if n, err := strconv.Atoi(cm[2]); err == nil {
+-				count = n
+-			}
+-		}
++		title, count := cleanTitle(rawTitle, unescape, stripNote)
+ 
+ 		boardURL := fmt.Sprintf("https://%s.5ch.io/%s/", server, boardName)
+ 		datFile := datNum + ".dat"
+@@ -69,8 +99,92 @@ func SearchGlobal(f *Fetcher, history HistoryStore, keyword string) ([]ThreadInf
+ 			LastRead: lastRead,
+ 		})
+ 	}
++	return results
++}
++
++// parseSearchResults は検索結果HTMLを ThreadInfo の列に変換する。
++// backend は "find" か "ff5ch" のどちらか。
++func parseSearchResults(htmlText string, backend string, history HistoryStore) []ThreadInfo {
++	if backend == "find" {
++		matches := findResultPattern.FindAllStringSubmatch(htmlText, -1)
++		return collectResults(matches, findThreadURLPattern, history, true, true)
++	}
++	matches := searchResultPattern.FindAllStringSubmatch(htmlText, -1)
++	return collectResults(matches, threadURLPattern, history, false, false)
++}
++
++func searchWithBackend(f *Fetcher, history HistoryStore, keyword string, backend string) ([]ThreadInfo, error) {
++	var searchURL string
++	switch backend {
++	case "ff5ch":
++		searchURL = searchBaseURL + url.QueryEscape(keyword)
++	case "find":
++		searchURL = findSearchBaseURL + url.QueryEscape(keyword)
++	default:
++		return nil, fmt.Errorf("未知の検索バックエンド: %s", backend)
++	}
++
++	body, _, err := f.Fetch(searchURL)
++	if err != nil {
++		return nil, fmt.Errorf("検索エラー: %w", err)
++	}
++
++	return parseSearchResults(toValidUTF8(body), backend, history), nil
++}
++
++// SearchGlobal は既定バックエンド("auto")で検索する。対話メニューとCLIで同じ検索経路を使う
++// (Rust版・Python版は facade の既定が auto で、TUIからも auto で検索する)。
++func SearchGlobal(f *Fetcher, history HistoryStore, keyword string) ([]ThreadInfo, error) {
++	return SearchGlobalWithBackend(f, history, keyword, "auto")
++}
++
++// SearchGlobalWithBackend は backend ("auto" / "find" / "ff5ch") を指定して検索する。
++// "auto" は find を主にし、エラーになるか0件だった場合に ff5ch へ切り替える。
++func SearchGlobalWithBackend(f *Fetcher, history HistoryStore, keyword string, backend string) ([]ThreadInfo, error) {
++	if backend != "auto" {
++		return searchWithBackend(f, history, keyword, backend)
++	}
++
++	results, err := searchWithBackend(f, history, keyword, "find")
++	if err == nil && len(results) > 0 {
++		return results, nil
++	}
++	return searchWithBackend(f, history, keyword, "ff5ch")
++}
++
++// SortResults は検索結果を並べ替える。
++//   - "asis": バックエンドが返した順のまま (find なら勢い順)。
++//   - "new": スレ立て時刻の新しい順。dat番号 (UNIX時刻) の降順で代用する。
++//   - "count": レス数の多い順。
++func SortResults(results []ThreadInfo, mode string) ([]ThreadInfo, error) {
++	switch mode {
++	case "asis":
++		return results, nil
++	case "new":
++		out := make([]ThreadInfo, len(results))
++		copy(out, results)
++		sort.SliceStable(out, func(i, j int) bool {
++			return datNumber(out[i].DatFile) > datNumber(out[j].DatFile)
++		})
++		return out, nil
++	case "count":
++		out := make([]ThreadInfo, len(results))
++		copy(out, results)
++		sort.SliceStable(out, func(i, j int) bool {
++			return out[i].Count > out[j].Count
++		})
++		return out, nil
++	default:
++		return nil, fmt.Errorf("未知のソート方式: %s", mode)
++	}
++}
+ 
+-	return results, nil
++func datNumber(datFile string) int {
++	n, err := strconv.Atoi(strings.TrimSuffix(datFile, ".dat"))
++	if err != nil {
++		return 0
++	}
++	return n
+ }
+ 
+ func toValidUTF8(body []byte) string {
+diff --git a/x5ch-go/fivechbrowser/search_test.go b/x5ch-go/fivechbrowser/search_test.go
+new file mode 100644
+index 0000000..a871112
+--- /dev/null
++++ b/x5ch-go/fivechbrowser/search_test.go
+@@ -0,0 +1,109 @@
++package fivechbrowser
++
++import (
++	"strings"
++	"testing"
++)
++
++type stubHistory struct{}
++
++func (stubHistory) GetLastRead(boardURL, datFile string) int     { return 0 }
++func (stubHistory) Exists(boardURL, datFile string) bool         { return false }
++func (stubHistory) AddNewThread(title, boardURL, datFile string) {}
++
++const findFixture = `<html><body>
++<a class="list_line_link" href="//mao.5ch.io/test/read.cgi/linux/1765829109/">
++<div class="list_line_link_title">テスト &amp; スレッド [862423712] (508)</div>
++</a>
++<a class="list_line_link" href="//egg.5ch.net/test/read.cgi/newsplus/1795000000/">
++<div class="list_line_link_title">注記なしスレ</div>
++</a>
++</body></html>`
++
++const ff5chFixture = `<html><body>
++<a href="https://mao.5ch.net/test/read.cgi/linux/1765829109/">テストスレ (123)</a>
++</body></html>`
++
++func TestParseSearchResultsFind(t *testing.T) {
++	results := parseSearchResults(findFixture, "find", stubHistory{})
++	if len(results) != 2 {
++		t.Fatalf("expected 2 results, got %d", len(results))
++	}
++
++	r := results[0]
++	if r.Title != "テスト & スレッド" {
++		t.Errorf("title: got %q, want %q (実体参照の復元と[数字]注記の除去)", r.Title, "テスト & スレッド")
++	}
++	if r.Count != 508 {
++		t.Errorf("count: got %d, want 508", r.Count)
++	}
++	if r.BoardURL != "https://mao.5ch.io/linux/" {
++		t.Errorf("board_url: got %q", r.BoardURL)
++	}
++	if r.DatFile != "1765829109.dat" {
++		t.Errorf("dat_file: got %q", r.DatFile)
++	}
++	if r.URL != "https://mao.5ch.io/test/read.cgi/linux/1765829109/" {
++		t.Errorf("url: got %q", r.URL)
++	}
++
++	r2 := results[1]
++	if r2.Title != "注記なしスレ" || r2.Count != 0 {
++		t.Errorf("second result: got title=%q count=%d", r2.Title, r2.Count)
++	}
++}
++
++func TestParseSearchResultsFF5ch(t *testing.T) {
++	results := parseSearchResults(ff5chFixture, "ff5ch", stubHistory{})
++	if len(results) != 1 {
++		t.Fatalf("expected 1 result, got %d", len(results))
++	}
++	r := results[0]
++	if r.Title != "テストスレ" || r.Count != 123 {
++		t.Errorf("got title=%q count=%d", r.Title, r.Count)
++	}
++	if r.BoardURL != "https://mao.5ch.io/linux/" {
++		t.Errorf("board_url: got %q (ホストは .io に正規化される)", r.BoardURL)
++	}
++}
++
++func TestSortResults(t *testing.T) {
++	results := []ThreadInfo{
++		{Title: "old", DatFile: "1000000000.dat", Count: 10},
++		{Title: "new", DatFile: "1795000000.dat", Count: 5},
++		{Title: "mid", DatFile: "1500000000.dat", Count: 99},
++	}
++
++	asis, err := SortResults(results, "asis")
++	if err != nil || asis[0].Title != "old" {
++		t.Errorf("asis: got %v, err %v", asis, err)
++	}
++
++	byNew, err := SortResults(results, "new")
++	if err != nil {
++		t.Fatalf("new: %v", err)
++	}
++	if got := byNew[0].Title + byNew[1].Title + byNew[2].Title; got != "newmidold" {
++		t.Errorf("new order: got %q, want new,mid,old", got)
++	}
++
++	byCount, err := SortResults(results, "count")
++	if err != nil {
++		t.Fatalf("count: %v", err)
++	}
++	if got := byCount[0].Title + byCount[1].Title + byCount[2].Title; got != "midoldnew" {
++		t.Errorf("count order: got %q, want mid,old,new", got)
++	}
++
++	if _, err := SortResults(results, "bogus"); err == nil || !strings.Contains(err.Error(), "未知のソート方式") {
++		t.Errorf("unknown mode should error, got %v", err)
++	}
++}
++
++func TestSearchGlobalWithBackendUnknown(t *testing.T) {
++	f := NewFetcher("test-agent")
++	if _, err := SearchGlobalWithBackend(f, stubHistory{}, "keyword", "bogus"); err == nil ||
++		!strings.Contains(err.Error(), "未知の検索バックエンド") {
++		t.Errorf("unknown backend should error before any fetch, got %v", err)
++	}
++}
+diff --git a/x5ch-go/webhook/webhook.go b/x5ch-go/webhook/webhook.go
+new file mode 100644
+index 0000000..28cc9b7
+--- /dev/null
++++ b/x5ch-go/webhook/webhook.go
+@@ -0,0 +1,183 @@
++// Package webhook は Discord Webhook 送信を担当する。
++// discord パッケージ (Bot API方式) とは独立した、より簡易な送信経路。
++//
++// Botトークンもスレッド作成も不要で、指定したチャンネルのWebhook URLへ直接
++// メッセージをPOSTするだけ。複数URLを指定した場合は全URLへ同一内容を
++// ブロードキャストする。
++// (Rust版 webhook.rs / Python版 webhook.py と同一仕様)
++package webhook
++
++import (
++	"bytes"
++	"encoding/json"
++	"fmt"
++	"io"
++	"net/http"
++	"os"
++	"strings"
++	"time"
++
++	"x5ch-go/fivechbrowser"
++)
++
++// MessageInterval は投稿と投稿の間の送信間隔。
++var MessageInterval = time.Second
++
++const (
++	maxContentRunes = 2000 // Discord のメッセージ上限
++	chunkRunes      = 1900 // 分割送信時の1チャンクの文字数
++	chunkInterval   = 500 * time.Millisecond
++)
++
++var httpClient = &http.Client{Timeout: 30 * time.Second}
++
++// LoadWebhookURLs は webhook URL一覧を読み込む。JSON配列・改行区切りテキストの
++// どちらにも対応する (`#`始まりの行はコメントとして無視)。
++// ファイルが無ければ空リストを返す。
++func LoadWebhookURLs(path string) []string {
++	raw, err := os.ReadFile(path)
++	if err != nil {
++		return nil
++	}
++
++	text := strings.TrimSpace(string(raw))
++	if text == "" {
++		return nil
++	}
++
++	var asArray []any
++	if err := json.Unmarshal([]byte(text), &asArray); err == nil && asArray != nil {
++		var urls []string
++		for _, u := range asArray {
++			s := strings.TrimSpace(fmt.Sprintf("%v", u))
++			if s != "" {
++				urls = append(urls, s)
++			}
++		}
++		return urls
++	}
++
++	var urls []string
++	for _, line := range strings.Split(text, "\n") {
++		line = strings.TrimSpace(line)
++		if line != "" && !strings.HasPrefix(line, "#") {
++			urls = append(urls, line)
++		}
++	}
++	return urls
++}
++
++// FormatPost は1レスを送信文面に整形する (Bot API版と同じフォーマット)。
++func FormatPost(post fivechbrowser.Post) string {
++	return fmt.Sprintf("**%d** : %s : %s\n%s", post.Num, post.Name, post.Date, post.Message)
++}
++
++func postOnce(url string, content string) error {
++	body, err := json.Marshal(map[string]string{"content": content})
++	if err != nil {
++		return err
++	}
++
++	for {
++		req, err := http.NewRequest(http.MethodPost, url, bytes.NewReader(body))
++		if err != nil {
++			return err
++		}
++		req.Header.Set("Content-Type", "application/json")
++
++		resp, err := httpClient.Do(req)
++		if err != nil {
++			return err
++		}
++		respBody, _ := io.ReadAll(resp.Body)
++		resp.Body.Close()
++
++		if resp.StatusCode == http.StatusTooManyRequests {
++			retryAfter := 1.0
++			var parsed struct {
++				RetryAfter float64 `json:"retry_after"`
++			}
++			if err := json.Unmarshal(respBody, &parsed); err == nil && parsed.RetryAfter > 0 {
++				retryAfter = parsed.RetryAfter
++			}
++			time.Sleep(time.Duration(retryAfter * float64(time.Second)))
++			continue
++		}
++
++		if resp.StatusCode >= 400 {
++			return fmt.Errorf("Webhook送信エラー: %d %s", resp.StatusCode, string(respBody))
++		}
++
++		return nil
++	}
++}
++
++// SendToWebhook は1件のメッセージを1つのURLへ送信する (2000字超は自動分割)。
++func SendToWebhook(url string, content string) error {
++	if runeLen(content) <= maxContentRunes {
++		return postOnce(url, content)
++	}
++
++	parts := splitByRunes(content, chunkRunes)
++	for i, part := range parts {
++		chunk := part
++		if i < len(parts)-1 {
++			chunk += "\n(続く...)"
++		}
++		if err := postOnce(url, chunk); err != nil {
++			return err
++		}
++		time.Sleep(chunkInterval)
++	}
++	return nil
++}
++
++// BroadcastPost は1件の投稿を全URLへブロードキャストする。
++// 送信に失敗したURLの一覧を返す。
++func BroadcastPost(urls []string, post fivechbrowser.Post) []string {
++	content := FormatPost(post)
++	var failed []string
++	for _, url := range urls {
++		if err := SendToWebhook(url, content); err != nil {
++			failed = append(failed, url)
++		}
++	}
++	return failed
++}
++
++// BroadcastPosts は複数の投稿を、1件ずつ全URLへ順にブロードキャストする。
++// 戻り値は {webhook_url: [送信失敗したpost.numのリスト]} の形。
++func BroadcastPosts(urls []string, posts []fivechbrowser.Post) map[string][]int {
++	return broadcastPosts(urls, posts, MessageInterval)
++}
++
++func broadcastPosts(urls []string, posts []fivechbrowser.Post, interval time.Duration) map[string][]int {
++	failures := make(map[string][]int, len(urls))
++	for _, u := range urls {
++		failures[u] = []int{}
++	}
++	for _, post := range posts {
++		for _, u := range BroadcastPost(urls, post) {
++			failures[u] = append(failures[u], post.Num)
++		}
++		time.Sleep(interval)
++	}
++	return failures
++}
++
++func runeLen(s string) int {
++	return len([]rune(s))
++}
++
++func splitByRunes(s string, n int) []string {
++	r := []rune(s)
++	var chunks []string
++	for i := 0; i < len(r); i += n {
++		end := i + n
++		if end > len(r) {
++			end = len(r)
++		}
++		chunks = append(chunks, string(r[i:end]))
++	}
++	return chunks
++}
+diff --git a/x5ch-go/webhook/webhook_test.go b/x5ch-go/webhook/webhook_test.go
+new file mode 100644
+index 0000000..1dfd398
+--- /dev/null
++++ b/x5ch-go/webhook/webhook_test.go
+@@ -0,0 +1,145 @@
++package webhook
++
++import (
++	"encoding/json"
++	"io"
++	"net/http"
++	"net/http/httptest"
++	"os"
++	"path/filepath"
++	"strings"
++	"sync"
++	"testing"
++
++	"x5ch-go/fivechbrowser"
++)
++
++func writeTemp(t *testing.T, content string) string {
++	t.Helper()
++	path := filepath.Join(t.TempDir(), "webhooks.txt")
++	if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
++		t.Fatal(err)
++	}
++	return path
++}
++
++func TestLoadWebhookURLsJSON(t *testing.T) {
++	path := writeTemp(t, `["https://example.com/a", " https://example.com/b ", ""]`)
++	urls := LoadWebhookURLs(path)
++	if len(urls) != 2 || urls[0] != "https://example.com/a" || urls[1] != "https://example.com/b" {
++		t.Errorf("got %v", urls)
++	}
++}
++
++func TestLoadWebhookURLsLines(t *testing.T) {
++	path := writeTemp(t, "# コメント\nhttps://example.com/a\n\nhttps://example.com/b\n")
++	urls := LoadWebhookURLs(path)
++	if len(urls) != 2 || urls[0] != "https://example.com/a" || urls[1] != "https://example.com/b" {
++		t.Errorf("got %v", urls)
++	}
++}
++
++func TestLoadWebhookURLsMissing(t *testing.T) {
++	if urls := LoadWebhookURLs(filepath.Join(t.TempDir(), "none.json")); len(urls) != 0 {
++		t.Errorf("missing file should give empty, got %v", urls)
++	}
++}
++
++func TestFormatPost(t *testing.T) {
++	got := FormatPost(fivechbrowser.Post{Num: 42, Name: "名無し", Date: "2026/01/01", Message: "本文"})
++	want := "**42** : 名無し : 2026/01/01\n本文"
++	if got != want {
++		t.Errorf("got %q, want %q", got, want)
++	}
++}
++
++// recordingServer は受け取った content の一覧を記録するテスト用サーバ。
++type recordingServer struct {
++	mu       sync.Mutex
++	contents []string
++	handler  func(call int, w http.ResponseWriter)
++}
++
++func (s *recordingServer) start(t *testing.T) *httptest.Server {
++	t.Helper()
++	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
++		body, _ := io.ReadAll(r.Body)
++		var payload struct {
++			Content string `json:"content"`
++		}
++		_ = json.Unmarshal(body, &payload)
++		s.mu.Lock()
++		s.contents = append(s.contents, payload.Content)
++		call := len(s.contents)
++		s.mu.Unlock()
++		if s.handler != nil {
++			s.handler(call, w)
++			return
++		}
++		w.WriteHeader(http.StatusNoContent)
++	}))
++	t.Cleanup(srv.Close)
++	return srv
++}
++
++func TestSendToWebhookSplit(t *testing.T) {
++	rec := &recordingServer{}
++	srv := rec.start(t)
++
++	content := strings.Repeat("あ", 4500)
++	if err := SendToWebhook(srv.URL, content); err != nil {
++		t.Fatalf("send: %v", err)
++	}
++	if len(rec.contents) != 3 {
++		t.Fatalf("expected 3 chunks, got %d", len(rec.contents))
++	}
++	if !strings.HasSuffix(rec.contents[0], "\n(続く...)") || !strings.HasSuffix(rec.contents[1], "\n(続く...)") {
++		t.Errorf("non-final chunks should end with (続く...)")
++	}
++	if strings.HasSuffix(rec.contents[2], "(続く...)") {
++		t.Errorf("final chunk should not have (続く...)")
++	}
++	joined := strings.ReplaceAll(strings.Join(rec.contents, ""), "\n(続く...)", "")
++	if joined != content {
++		t.Errorf("joined chunks do not reproduce the original content")
++	}
++}
++
++func TestSendToWebhook429Retry(t *testing.T) {
++	rec := &recordingServer{handler: func(call int, w http.ResponseWriter) {
++		if call == 1 {
++			w.WriteHeader(http.StatusTooManyRequests)
++			_, _ = w.Write([]byte(`{"retry_after": 0.01}`))
++			return
++		}
++		w.WriteHeader(http.StatusNoContent)
++	}}
++	srv := rec.start(t)
++
++	if err := SendToWebhook(srv.URL, "hello"); err != nil {
++		t.Fatalf("send should succeed after retry: %v", err)
++	}
++	if len(rec.contents) != 2 {
++		t.Errorf("expected 2 attempts, got %d", len(rec.contents))
++	}
++}
++
++func TestBroadcastPostsFailures(t *testing.T) {
++	good := (&recordingServer{}).start(t)
++	bad := (&recordingServer{handler: func(call int, w http.ResponseWriter) {
++		w.WriteHeader(http.StatusInternalServerError)
++	}}).start(t)
++
++	posts := []fivechbrowser.Post{
++		{Num: 1, Name: "a", Date: "d", Message: "m1"},
++		{Num: 2, Name: "b", Date: "d", Message: "m2"},
++	}
++	failures := broadcastPosts([]string{good.URL, bad.URL}, posts, 0)
++
++	if len(failures[good.URL]) != 0 {
++		t.Errorf("good url should have no failures, got %v", failures[good.URL])
++	}
++	if len(failures[bad.URL]) != 2 || failures[bad.URL][0] != 1 || failures[bad.URL][1] != 2 {
++		t.Errorf("bad url should fail posts 1 and 2, got %v", failures[bad.URL])
++	}
++}

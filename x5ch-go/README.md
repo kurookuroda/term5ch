@@ -7,16 +7,23 @@ Ruby製CLI「x5ch」（5chブラウザ + Discord転送ツール）をGoに移植
 対話TUI以外に、非対話で使えるサブコマンドがあります。
 
 ```bash
-x5ch search <keyword>                          # 全板検索(JSON出力、TTS連携等向け)
+x5ch search <keyword> [--backend auto|find|ff5ch] [--sort asis|new|count]  # 全板検索(JSON出力、TTS連携等向け)
 x5ch read <board_url> <dat_file>                # スレ本文取得(JSON出力、TTS連携等向け)
 x5ch export <board_url> <dat_file> [--since-num N]  # アーカイブ用の完全なJSON出力(BBSミラー用)
+x5ch export-batch --source history|queue [--incremental]  # 複数スレを一括でexport
+x5ch webhook-send <json_file|-> [--webhook-url URL ...]  # export/export-batchのJSONをDiscord Webhookへ送信
 ```
 
 `search`/`read`は `{"ok": true/false, ...}` という封筒構造で結果を返します(失敗時は`error`/`error_type`)。
 `export`は `source`/`thread`/`posts` を持つアーカイブ向けの完全な構造で、`mail`欄のデコード・
 `reply_to`(返信関係)・`posted_at`のISO8601変換などを含みます。
 
-**未実装**: 複数スレを一括で`export`する `export-batch` サブコマンドはまだありません。
+`search`の `--backend` は検索サービスを選ぶもので、`auto`(既定)は公式 `find.5ch.io` を主にし、
+エラーになるか0件だった場合に `ff5ch.syoboi.jp` へ自動で切り替えます。`--sort` は
+`new`(スレ立ての新しい順)/`count`(レス数の多い順)への並べ替えです。
+
+`webhook-send`は Bot トークン不要の Webhook 方式で、投稿を1件ずつ全URLへ送ります。
+URLは `--webhook-url` で指定するか、`~/.x5ch_webhooks.json`(JSON配列または改行区切りテキスト)に用意します。
 
 ## ビルド
 
@@ -66,6 +73,7 @@ export X5CH_DISCORD_CHANNEL_ID="..."
 | `X5CH_DISCORD_CHANNEL_ID` | (空、Discord機能無効) |
 | `X5CH_HISTORY_FILE` | `~/.x5ch_history.json` |
 | `X5CH_QUEUE_FILE` | `~/.x5ch_queue.json` |
+| `X5CH_WEBHOOK_URLS_FILE` | `~/.x5ch_webhooks.json` |
 | `X5CH_LOCK_FILE` | `~/.x5ch.lock` |
 | `X5CH_PID_FILE` | `~/.x5ch.pid` |
 
@@ -100,4 +108,5 @@ transfer/           Discord転送キューのワーカー(Ruby版 TransferWorker
 pager/              スレッド本文のスクロール表示(Ruby版 ViPager 相当)
 selector/           階層メニューのページング/選択UI(Ruby版 select_item 相当)
 discord/            Discord REST API呼び出し(Ruby版 DiscordManager 相当)
+webhook/            Discord Webhook送信(webhook-send サブコマンド用)
 ```
